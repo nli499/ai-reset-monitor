@@ -1,14 +1,5 @@
 {
-  "pending": {
-    "codex_resets:2127987172976529572": {
-      "event": {
-        "id": "2127987172976529572",
-        "title": "✅ Codex 额度重置公告",
-        "body": "公告时间：2026-12-03 15:27 北京时间\nTook a while longer to propagate, but all done. Tomorrow, we reset again. Will just say that it will by by EOD and not a specific time to give a little more flexibility. https://t.\nhttps://x.com/thsottiaux/status/2127987172976529572\n\nData: codex-reset.com — https://codex-reset.com/"
-      },
-      "delivered": []
-    }
-  },
+  "pending": {},
   "codex_resets": [
     "2087706104814023111",
     "2091688655828246890",
