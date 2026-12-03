@@ -5,6 +5,7 @@ import smtplib
 import ssl
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from html import escape
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -37,22 +38,92 @@ def beijing_time(value):
     )
 
 
-def event(event_id, title, lines, link, source):
-    if not PUBLIC_LINK.fullmatch(link or ""):
-        link = source
-    credit = f"Data: {source.removeprefix('https://').rstrip('/')} — {source}"
-    return {"id": str(event_id), "title": title, "body": "\n".join([*lines, link, "", credit])}
+def reset_notice(event_id, product, summary, link, source, *, published=None,
+                 window=None, probabilities=None, is_signal=False):
+    # Classify narrowly; unstructured copy is never a verified time or a completion.
+    text = re.sub(r"https?://\S+", "", summary or "")
+    ahead = bool(re.search(r"\btomorrow\b", text, re.I) and
+                 re.search(r"\breset\b", text, re.I) and
+                 not re.search(r"\b(?:no reset|won.t reset|not reset|might reset|could reset|hope to reset)\b", text, re.I))
+    done = bool(re.search(
+        r"(?:\ball done\b|\breset (?:is |was |has been )?(?:complete(?:d)?|done)\b|"
+        r"\b(?:finished|completed) (?:the |this )?reset\b)", text, re.I)
+        and not re.search(r"\b(?:not (?:yet )?(?:done|complete)|once (?:it.s )?(?:done|complete)|"
+                          r"when (?:it.s )?(?:done|complete)|will be (?:done|complete))\b", text, re.I))
+    time = None
+    time_label = None
+    note = None
+    target = (window or {}).get("target_at")
+    if target:
+        time = beijing_time(target)
+        time_label = "预告截止" if window.get("target_kind") == "deadline" else "预告时间"
+    elif ahead:
+        time_label = "下一轮"
+        time = "发帖次日结束前" if re.search(r"\b(?:EOD|end of (?:the )?day)\b", text, re.I) else "发帖次日"
+        note = "原帖未明确时区或具体时刻。"
+    elif is_signal:
+        time_label, time = "预告时间", "未明确"
+
+    if is_signal or time:
+        status = "重置预告"
+    elif done:
+        status = "重置已完成"
+    else:
+        status = "新公告"
+        time_label, time = "重置时间", "未提取"
+
+    probabilities = probabilities or {}
+    model = None
+    if all(probabilities.get(f"rounded_{hours}h") is not None for hours in (24, 48)):
+        model = f"追踪站预测：24 小时 {probabilities['rounded_24h']}% · 48 小时 {probabilities['rounded_48h']}%"
+    return {
+        "id": str(event_id), "title": f"{product} · {status}",
+        "time_label": time_label, "time": time, "note": note,
+        "previous": "上一轮：发帖者称已完成" if done and (ahead or target) else None,
+        "published": beijing_time(published) if published else None,
+        "model": model, "post": link if PUBLIC_LINK.fullmatch(link or "") else None,
+        "source": source,
+    }
+
+
+def notification_text(notification, html=False):
+    title = notification["title"]
+    if "body" in notification:
+        # Queued notifications written by an older version must still deliver.
+        body = notification["body"]
+        return f"<b>{escape(title)}</b>\n\n{escape(body)}" if html else body
+
+    time, label = notification.get("time"), notification.get("time_label")
+    facts = []
+    if time and label:
+        line = f"{label}：{time}"
+        facts.append(f"<b>{escape(line)}</b>" if html else line)
+    if notification.get("note"):
+        facts.append(escape(notification["note"]) if html else notification["note"])
+
+    context = [notification.get("previous"), notification.get("model")]
+    if notification.get("published"):
+        context.append(f"发布：{notification['published']}")
+    context = [escape(line) if html else line for line in context if line]
+    links = []
+    for label, url in (("查看原帖", notification.get("post")), ("查看追踪站", notification.get("source"))):
+        if url:
+            links.append(f'<a href="{escape(url, quote=True)}">{label}</a>' if html else f"{label}：{url}")
+    sections = []
+    if html:
+        sections.append(f"<b>{escape(title)}</b>")
+    sections += ["\n".join(block) for block in (facts, context) if block]
+    if links:
+        sections.append((" · " if html else "\n").join(links))
+    return "\n\n".join(sections)
 
 
 def codex_resets():
     timeline = json.loads(fetch(CODEX + "api/timeline?group=reset&limit=50"))
     items = sorted(timeline["events"], key=lambda item: item.get("announced_at") or "")
     return [
-        event(
-            item["id"], "✅ Codex 额度重置公告",
-            [f"公告时间：{beijing_time(item.get('announced_at'))}", item.get("summary") or "已发布重置公告"],
-            item.get("url"), CODEX,
-        )
+        reset_notice(item["id"], "Codex", item.get("summary"), item.get("url"), CODEX,
+                     published=item.get("announced_at"))
         for item in items
         if item.get("group") == "reset" and item.get("announcement_state") == "announced"
     ]
@@ -70,14 +141,8 @@ def codex_signals():
     signal_id = signal.get("alert_event_id") or signal.get("tweet_id") or signal.get("url")
     if not signal_id:
         raise ValueError("Codex 预警缺少公告标识")
-    probabilities = forecast.get("probabilities") or {}
-    lines = [signal.get("summary") or "追踪站记录到重置预告"]
-    if window.get("target_at"):
-        label = "预告截止" if window.get("target_kind") == "deadline" else "预告时间"
-        lines.append(f"{label}：{beijing_time(window['target_at'])}")
-    if all(probabilities.get(f"rounded_{hours}h") is not None for hours in (24, 48)):
-        lines.append(f"追踪站模型 24h / 48h：{probabilities['rounded_24h']}% / {probabilities['rounded_48h']}%")
-    return [event(signal_id, "⚠️ Codex 重置预警", lines, signal.get("url"), CODEX)]
+    return [reset_notice(signal_id, "Codex", signal.get("summary"), signal.get("url"), CODEX,
+                         window=window, probabilities=forecast.get("probabilities"), is_signal=True)]
 
 
 def antigravity_resets():
@@ -99,10 +164,10 @@ def antigravity_resets():
             summary = "Antigravity Reset 收录了新的公开重置公告。"
         post_id = match[1]
         posted_at = datetime.fromtimestamp(((int(post_id) >> 22) + 1288834974657) / 1000, timezone.utc)
-        posts[post_id] = event(
-            post_id, "🚀 Antigravity 公开额度重置公告",
-            [f"公告时间：{beijing_time(posted_at.isoformat())}", summary[:800]],
+        posts[post_id] = reset_notice(
+            post_id, "Antigravity", summary,
             f"https://x.com/_mohansolo/status/{post_id}", ANTIGRAVITY,
+            published=posted_at.isoformat(),
         )
     if not posts:
         raise ValueError("Antigravity 首页未找到正式公告链接")
@@ -113,7 +178,8 @@ def send_telegram(notification):
     result = json.loads(fetch(
         f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
         {"chat_id": os.environ["TELEGRAM_CHAT_ID"],
-         "text": notification["title"] + "\n\n" + notification["body"]},
+         "text": notification_text(notification, html=True),
+         "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}},
     ))
     if not result.get("ok"):
         raise ValueError("Telegram API 未接受消息")
@@ -128,7 +194,7 @@ def send_email(notification):
     message["Subject"] = notification["title"]
     message["From"] = user
     message["To"] = ", ".join(recipients)
-    message.set_content(notification["body"])
+    message.set_content(notification_text(notification))
     context = ssl.create_default_context()
     client = (
         smtplib.SMTP_SSL(host, port, timeout=TIMEOUT, context=context)
