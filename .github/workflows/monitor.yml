@@ -1,13 +1,6 @@
 name: Codex & Antigravity Reset Monitor
 
 on:
-  schedule:
-    - cron: '7,22,37,52 * * * *'
-  push:
-    paths:
-      - .github/workflows/monitor.yml
-      - scripts/check_resets.py
-      - requirements.txt
   workflow_dispatch:
     inputs:
       test_notify:
