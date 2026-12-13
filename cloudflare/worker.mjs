@@ -100,22 +100,49 @@ function message(e) {
 async function deliver(env, mail) {
   return env.EMAIL.send({to:env.EMAIL_TO,from:{email:env.EMAIL_FROM,name:'Reset Monitor'},subject:mail.subject,text:mail.text});
 }
+export async function telegram(env, mail, request = fetch) {
+  const token = env.TELEGRAM_BOT_TOKEN, chat = env.TELEGRAM_CHAT_ID;
+  if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(token ?? '') || !/^-?\d{4,20}$/.test(chat ?? '')) throw new Error('telegram-not-configured');
+  try {
+    const response = await request('https://api.telegram.org/bot' + token + '/sendMessage', {
+      method:'POST', redirect:'error', signal:AbortSignal.timeout(10000),
+      headers:{'content-type':'application/json'},
+      body:JSON.stringify({chat_id:chat,text:mail.text,link_preview_options:{is_disabled:true}})
+    });
+    const data=await response.json();
+    if (!response.ok || data.ok !== true || !Number.isInteger(data.result?.message_id)) return {ok:false,status:response.status};
+    return {ok:true,id:data.result.message_id};
+  } catch { return {ok:false,status:null}; }
+}
+export async function deliverQueued(events, channels, now, dispatch) {
+  let failed = false;
+  for (const e of events.filter(x=>channels.some(c=>!x.delivered?.[c])).slice(0,4)) {
+    e.delivered ??= {};
+    for (const channel of channels) {
+      if(e.delivered[channel]) continue;
+      try { await dispatch(channel,e); e.delivered[channel]=iso(now); }
+      catch { failed=true; console.error('reset-delivery-error:' + channel); }
+    }
+  }
+  return failed;
+}
 async function tick(env, now) {
   const data=await readSources(now);
   console.log(JSON.stringify({mode:env.LIVE==='yes'?'live':'dry-run',sources:data.sources,at:iso(now)}));
-  if (env.LIVE !== 'yes') {
-    await env.STATE.put('last_probe',JSON.stringify({at:iso(now),sources:data.sources}));
-  } else {
+  await env.STATE.put('last_probe',JSON.stringify({at:iso(now),sources:data.sources,mode:env.LIVE==='yes'?'live':'dry-run'}));
+  if (env.LIVE === 'yes') {
     const cutoff=date(env.CUTOVER_AT);
     if(!Number.isFinite(cutoff)) throw Error('cutover-not-configured');
     const prev=await env.STATE.get('outbox',{type:'json'}) ?? {events:[]};
     const merged=mergeEvents(prev,data.events,cutoff,now);
-    let failed=false;
-    for(const e of merged.filter(x=>!x.sent).slice(0,4)) {
-      try{await deliver(env,message(e));e.sent=iso(now);}catch{failed=true;console.error('reset-email-provider-error');}
-    }
-    if(JSON.stringify(merged)!==JSON.stringify(prev.events)) await env.STATE.put('outbox',JSON.stringify({events:merged}));
-    if(failed) throw Error('email-awaiting-retry');
+    const previousJSON=JSON.stringify(prev.events);
+    const channels=env.TELEGRAM_LIVE==='yes' ? ['email','telegram'] : ['email'];
+    const failed=await deliverQueued(merged,channels,now,async(channel,e)=>{
+      if(channel==='email') await deliver(env,message(e));
+      else if(!(await telegram(env,message(e))).ok) throw Error('telegram-rejected');
+    });
+    if(JSON.stringify(merged)!==previousJSON) await env.STATE.put('outbox',JSON.stringify({events:merged}));
+    if(failed) throw Error('notification-awaiting-retry');
   }
   if(Object.values(data.sources).some(x=>typeof x!=='number')) throw Error('reset-source-incomplete');
 }
@@ -127,6 +154,12 @@ export default {
     if(req.method==='GET' && path==='/diagnose'){
       const data=await readSources(Date.now());
       return Response.json({sources:data.sources,classified:data.events.reduce((a,e)=>(a[e.kind]=(a[e.kind]||0)+1,a),{}),cron:await env.STATE.get('last_probe',{type:'json'})},{headers:{'cache-control':'no-store'}});
+    }
+    if(req.method==='POST' && path==='/test-telegram' && env.TELEGRAM_LIVE!=='yes'){
+      try{
+        const v=await telegram(env,{text:'重置提醒迁移测试：这是一条 Cloudflare Worker 测试消息，不代表 Codex 或 Antigravity 已重置。'});
+        return Response.json({accepted:v.ok,providerStatus:v.status ?? null,messageId:v.id ?? null},{status:v.ok?200:502,headers:{'cache-control':'no-store'}});
+      }catch{return Response.json({accepted:false,reason:'telegram-not-configured'},{status:503});}
     }
     if(req.method==='POST' && path==='/test-email' && env.LIVE!=='yes'){
       try{
