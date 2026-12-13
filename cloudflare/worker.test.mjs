@@ -33,7 +33,7 @@ test('Telegram requires provider acceptance and never follows redirects',async()
   const env={TELEGRAM_BOT_TOKEN:'123456:abcdefghijklmnopqrstuv', TELEGRAM_CHAT_ID:'123456'};
   const r=await telegram(env,{text:'test'},async (u,o)=>{
     assert.equal(new URL(u).hostname,'api.telegram.org');
-    assert.equal(o.redirect,'error');
+    assert.equal(o.redirect,'manual');
     assert.deepEqual(JSON.parse(o.body),{chat_id:'123456',text:'test',link_preview_options:{is_disabled:true}});
     return new Response(JSON.stringify({ok:true,result:{message_id:7}}));
   });

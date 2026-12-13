@@ -105,7 +105,7 @@ export async function telegram(env, mail, request = fetch) {
   if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(token ?? '') || !/^-?\d{4,20}$/.test(chat ?? '')) throw new Error('telegram-not-configured');
   try {
     const response = await request('https://api.telegram.org/bot' + token + '/sendMessage', {
-      method:'POST', redirect:'error', signal:AbortSignal.timeout(10000),
+      method:'POST', redirect:'manual', signal:AbortSignal.timeout(10000),
       headers:{'content-type':'application/json'},
       body:JSON.stringify({chat_id:chat,text:mail.text,link_preview_options:{is_disabled:true}})
     });
